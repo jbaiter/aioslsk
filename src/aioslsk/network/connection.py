@@ -323,21 +323,24 @@ class DataConnection(Connection, abc.ABC):
                     await self._perform_message_callback(message)
 
     async def _read(
-            self, reader_coro: Awaitable[Optional[bytes]],
+            self, reader: Awaitable[Optional[bytes]] | Callable[[], Awaitable[Optional[bytes]]],
             timeout: Optional[float] = None) -> Optional[bytes]:
         """Read data from the connection using the passed ``reader_coro``. When
         an error occurs during reading the connection will be CLOSED
 
-        :param reader_coro: coroutine that reads the data
+        :param reader: awaitable that reads the data, or a callable that
+            lazily creates it
         :return: the return value of the ``reader_coro``, ``None`` if EOF
         :raise ConnectionReadError: upon any kind of read error/timeout
         """
         try:
             if timeout:
                 async with asyncio.timeout(timeout) as self._read_timeout_object:  # type: ignore[assignment]
+                    reader_coro = reader() if callable(reader) else reader
                     data = await reader_coro
 
             else:
+                reader_coro = reader() if callable(reader) else reader
                 data = await reader_coro
 
         except asyncio.IncompleteReadError as exc:
@@ -387,7 +390,7 @@ class DataConnection(Connection, abc.ABC):
         :return: The message as a ``bytes`` object. ``None`` if the connection
             returned EOF
         """
-        return await self._read(self._read_message(), timeout=self.read_timeout)
+        return await self._read(self._read_message, timeout=self.read_timeout)
 
     async def receive_message_object(self) -> Optional[MessageDataclass]:
         """Receives a single message and parses it to a :class:`.MessageDataclass`
@@ -418,13 +421,14 @@ class DataConnection(Connection, abc.ABC):
         if not self._reader:
             raise ConnectionReadError(
                 f"{self.hostname}:{self.port} : cannot read until EOF, connection is not open")
+        reader = self._reader
 
         # Note: _read raises ConnectionReadError also on IncompleteReadError,
         # however when using StreamReader.read this error can never be raised
         # and thus this method shouldn't worry about potentially not returning
         # partial data
         try:
-            return await self._read(self._reader.read(-1))
+            return await self._read(lambda: reader.read(-1))
         except ConnectionReadError:
             if raise_exception:
                 raise
@@ -656,8 +660,11 @@ class PeerConnection(DataConnection):
                 f"{self.hostname}:{self.port} : cannot read transfer ticket, "
                 "connection is not open"
             )
+        reader = self._reader
 
-        data = await self._read(self._reader.readexactly(struct.calcsize('I')))
+        data = await self._read(
+            lambda: reader.readexactly(struct.calcsize('I'))
+        )
         if data is None:  # pragma: no cover
             raise ConnectionReadError(
                 f"{self.hostname}:{self.port} : couldn't receive transfer ticket, "
@@ -674,8 +681,11 @@ class PeerConnection(DataConnection):
                 f"{self.hostname}:{self.port} : cannot read transfer offset, "
                 "connection is not open"
             )
+        reader = self._reader
 
-        data = await self._read(self._reader.readexactly(struct.calcsize('Q')))
+        data = await self._read(
+            lambda: reader.readexactly(struct.calcsize('Q'))
+        )
         if data is None:  # pragma: no cover
             raise ConnectionReadError(
                 f"{self.hostname}:{self.port} : couldn't receive transfer offset, "
@@ -702,9 +712,11 @@ class PeerConnection(DataConnection):
         if not self._reader:
             raise ConnectionReadError(
                 f"{self.hostname}:{self.port} : cannot read data, connection is not open")
+        reader = self._reader
 
         return await self._read(
-            self._reader.read(n_bytes), timeout=self.transfer_read_timeout)
+            lambda: reader.read(n_bytes), timeout=self.transfer_read_timeout
+        )
 
     async def receive_file(
             self, file_handle: AsyncBufferedIOBase, filesize: int,

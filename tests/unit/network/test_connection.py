@@ -25,7 +25,7 @@ from aioslsk.network.connection import (
 )
 from aioslsk.network.network import Network
 
-from asyncio import IncompleteReadError, TimeoutError
+from asyncio import CancelledError, IncompleteReadError, TimeoutError
 import pytest
 from unittest.mock import AsyncMock, call, Mock, patch
 
@@ -200,13 +200,41 @@ class TestDataConnection:
     async def test_receiveMessage_timeoutException_shouldDisconnectAndRaise(self, network: Network):
         connection = self._create_connection(network)
         connection._reader = Mock()
+        connection._read_message = AsyncMock()
         connection.disconnect = AsyncMock()
 
         with patch('asyncio.timeout', side_effect=TimeoutError):
             with pytest.raises(ConnectionReadError):
                 await connection.receive_message()
 
+        connection._read_message.assert_not_called()
         connection.disconnect.assert_awaited_once_with(CloseReason.TIMEOUT)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('timeout', [None, 1.0])
+    @pytest.mark.parametrize('lazy', [False, True])
+    async def test_read_acceptsAwaitableOrFactory(self, network, timeout, lazy):
+        connection = self._create_connection(network)
+        reader = AsyncMock(return_value=b'data')
+        result = await connection._read(reader if lazy else reader(), timeout=timeout)
+        assert result == b'data'
+        reader.assert_awaited_once_with()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('error', [TimeoutError, CancelledError])
+    async def test_read_timeoutEntryFailure_doesNotCreateReadCoroutine(self, network, error):
+        connection = self._create_connection(network)
+        connection.disconnect = AsyncMock()
+        reader = AsyncMock()
+        context = AsyncMock()
+        context.__aenter__.side_effect = error
+        expected_error = ConnectionReadError if error is TimeoutError else CancelledError
+
+        with patch('asyncio.timeout', return_value=context):
+            with pytest.raises(expected_error):
+                await connection._read(reader, timeout=1.0)
+
+        reader.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_receiveMessage_incompleteReadException_eof_shouldDisconnect(self, network: Network):
@@ -459,6 +487,7 @@ class TestPeerConnection:
             with pytest.raises(ConnectionReadError):
                 await connection.receive_data(to_read)
 
+        connection._reader.read.assert_not_called()
         connection.disconnect.assert_awaited_once_with(CloseReason.TIMEOUT)
 
     # receive_file

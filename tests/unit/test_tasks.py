@@ -8,12 +8,22 @@ async def dummy_coro():
     pass
 
 
+def _create_task_and_close(async_task: Mock):
+    def _inner(coro, *args, **kwargs):
+        coro.close()
+        return async_task
+    return _inner
+
+
 class TestBackgroundTask:
 
     def test_start_shouldCreateTask(self):
         task = BackgroundTask(1.0, dummy_coro)
         async_task = Mock()
-        with patch('asyncio.create_task', return_value=async_task) as create_task:
+        with patch(
+            'asyncio.create_task',
+            side_effect=_create_task_and_close(async_task)
+        ) as create_task:
             task.start()
 
         assert task._task == async_task
@@ -23,7 +33,10 @@ class TestBackgroundTask:
     def test_start_alreadyStarted_shouldDoNothing(self):
         task = BackgroundTask(1.0, dummy_coro)
         async_task = Mock()
-        with patch('asyncio.create_task', return_value=async_task) as create_task:
+        with patch(
+            'asyncio.create_task',
+            side_effect=_create_task_and_close(async_task)
+        ) as create_task:
             task.start()
             task.start()
 
@@ -32,7 +45,10 @@ class TestBackgroundTask:
     def test_cancel_shouldCancelTask(self):
         task = BackgroundTask(1.0, dummy_coro)
         async_task = Mock()
-        with patch('asyncio.create_task', return_value=async_task):
+        with patch(
+            'asyncio.create_task',
+            side_effect=_create_task_and_close(async_task)
+        ):
             task.start()
             ret_value = task.cancel()
 
@@ -122,7 +138,10 @@ class TestTimer:
     def test_start_shouldCreateTask(self):
         timer = Timer(1.0, dummy_coro)
         async_task = Mock()
-        with patch('asyncio.create_task', return_value=async_task) as create_task:
+        with patch(
+            'asyncio.create_task',
+            side_effect=_create_task_and_close(async_task)
+        ) as create_task:
             timer.start()
 
         assert timer._task == async_task
