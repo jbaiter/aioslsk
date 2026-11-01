@@ -25,6 +25,7 @@ from ..exceptions import (
     ConnectionWriteError,
     MessageDeserializationError,
     MessageSerializationError,
+    SearchReplyRejected,
 )
 from ..protocol import obfuscation
 from ..protocol.primitives import uint32, uint64, MessageDataclass
@@ -32,6 +33,7 @@ from ..protocol.messages import (
     DistributedMessage,
     PeerInitializationMessage,
     PeerMessage,
+    PeerSearchReply,
     ServerMessage,
 )
 from ..log_utils import ConnectionLoggerAdapter
@@ -300,6 +302,12 @@ class DataConnection(Connection, abc.ABC):
             try:
                 message = await self.receive_message_object()
 
+            except SearchReplyRejected:
+                # Search replies normally end the peer connection, including
+                # intentional rejections. Do not emit a partial message/event.
+                await self.disconnect(CloseReason.REQUESTED)
+                return
+
             except ConnectionReadError:
                 adapter.warning("read error", extra=self.__dict__)
 
@@ -541,6 +549,8 @@ class DataConnection(Connection, abc.ABC):
 
         try:
             message = self.deserialize_message(data)
+        except SearchReplyRejected:
+            raise
         except Exception as exc:
             raise MessageDeserializationError(data, "failed to deserialize message") from exc
 
@@ -777,6 +787,13 @@ class PeerConnection(DataConnection):
 
         else:
             if self.connection_type == PeerConnectionType.PEER:
+                admission = self.network.search_reply_filter
+                if admission is not None:
+                    _, message_id = uint32.deserialize(4, message_data)
+                    if message_id == PeerSearchReply.Request.MESSAGE_ID:
+                        ticket = PeerSearchReply.Request.deserialize_ticket(0, message_data)
+                        if not admission(ticket):
+                            raise SearchReplyRejected(ticket)
                 return PeerMessage.deserialize_request(message_data)
             else:
                 return DistributedMessage.deserialize_request(message_data)

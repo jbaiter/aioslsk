@@ -18,6 +18,7 @@ This file contains 2 types of messages:
 """
 from dataclasses import dataclass, field
 import logging
+import zlib
 from typing import ClassVar, Optional
 
 from ..exceptions import UnknownMessageError
@@ -1969,6 +1970,44 @@ class PeerSearchReply(PeerMessage):
 
         def serialize_into(self, buffer: bytearray, compress: bool = True) -> None:
             super(type(self), self).serialize_into(buffer, compress=compress)
+
+        @classmethod
+        def deserialize_ticket(cls, pos: int, message: bytes) -> int:
+            """Read only the ticket from a compressed search reply.
+
+            No result bytes are decompressed and no file objects are built.
+            Skip the username in small chunks rather than allocating a buffer
+            based on the peer-supplied username length. The full decoder remains
+            responsible for validating accepted message bodies.
+            """
+            pos, _ = uint32.deserialize(pos, message)
+            pos, message_id = uint32.deserialize(pos, message)
+            if message_id != cls.MESSAGE_ID:
+                raise ValueError(f"message id mismatch {message_id} != {cls.MESSAGE_ID}")
+
+            decompressor = zlib.decompressobj()
+
+            def read_header(size: int) -> bytes:
+                nonlocal pos
+                output = bytearray()
+                while len(output) < size:
+                    data = decompressor.unconsumed_tail
+                    if not data:
+                        # Do not copy the entire compressed body into zlib's
+                        # unconsumed_tail just to inspect a short header.
+                        data = message[pos:pos + 4096]
+                        pos += len(data)
+                    part = decompressor.decompress(data, size - len(output))
+                    if not part and not data:
+                        raise ValueError("truncated search reply header")
+                    output.extend(part)
+                return bytes(output)
+
+            _, remaining = uint32.deserialize(0, read_header(4))
+            while remaining:
+                remaining -= len(read_header(min(remaining, 4096)))
+            _, ticket = uint32.deserialize(0, read_header(4))
+            return ticket
 
         @classmethod
         def deserialize(cls, pos: int,  message: bytes, decompress: bool = True):

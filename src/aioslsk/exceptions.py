@@ -44,6 +44,14 @@ class MessageDeserializationError(AioSlskException):
         self.message: str = message
 
 
+class SearchReplyRejected(AioSlskException):
+    """A search reply was intentionally rejected before its body was decoded."""
+
+    def __init__(self, ticket: int):
+        self.ticket = ticket
+        super().__init__(f"search ticket {ticket} is not accepting results")
+
+
 class FileError(AioSlskException):
     pass
 

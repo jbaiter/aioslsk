@@ -179,7 +179,31 @@ Following example shows how to manually remove a search request:
     client.searches.remove_request(request)
 
 After removal there will be no more :class:`SearchResultEvent` events emitted for the removed
-request
+request. Later peer replies are rejected after inspecting their compressed header, before
+fully decompressing or parsing their result bodies.
+
+Stopping Results Without Removing a Request
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Consumers can stop receiving results while keeping a request and its existing results available:
+
+.. code-block:: python
+
+    client.searches.stop_receiving_results(request)  # Also accepts a ticket number
+    assert not client.searches.accepts_results(request.ticket)
+    print(request.results)  # The existing snapshot is retained
+
+This is useful when a consumer reaches its own file or memory limit. It does not send a
+network-wide cancellation command, remove the request, or emit a request-removed event. The
+request can still expire through its normal timeout or be removed explicitly. Admission is
+per client, applies to global, room, user and wishlist searches, and is also closed for
+retained requests when the session is destroyed or the search manager stops. Start a new
+search to receive fresh results.
+
+Accepted replies retain the normal protocol decoding and result/event behavior, including
+locked files and ``searches.send.store_results=False``. Rejection avoids result-body decoding,
+not receiving the compressed packet or de-obfuscating it. It does not impose a result cap,
+limit the size of accepted replies, or provide a general decompression-memory quota.
 
 Automatically Removing Requests
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~

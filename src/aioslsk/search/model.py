@@ -107,3 +107,5 @@ class SearchRequest:
     started: datetime.datetime = field(default_factory=datetime.datetime.now)
 
     timer: Optional[Timer] = None
+    accept_results: bool = True
+    """Whether to receive more results; existing results remain available."""

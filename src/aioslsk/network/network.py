@@ -1,6 +1,7 @@
 from __future__ import annotations
 import asyncio
 from async_upnp_client.profiles.igd import PortMappingEntry
+from collections.abc import Callable
 from dataclasses import dataclass
 import enum
 from functools import partial
@@ -167,6 +168,9 @@ class Network:
     def __init__(self, settings: Settings, event_bus: EventBus):
         self._settings: Settings = settings
         self._event_bus: EventBus = event_bus
+        # SearchManager installs a per-runtime predicate. Standalone Network
+        # users retain the normal, unfiltered protocol decoding behavior.
+        self.search_reply_filter: Optional[Callable[[int], bool]] = None
         self._upnp = upnp.UPNP()
         self._ticket_generator = ticket_generator()
         self._expected_response_futures: list[ExpectedResponse] = []
