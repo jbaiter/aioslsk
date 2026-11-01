@@ -1785,12 +1785,13 @@ class CannotConnect(ServerMessage):
     class Request(MessageDataclass):
         MESSAGE_ID: ClassVar[uint32] = uint32(0x03E9)
         ticket: int = field(metadata={'type': uint32})
-        username: Optional[str] = field(metadata={'type': string})
+        username: Optional[str] = field(default=None, metadata={'type': string, 'optional': True})
 
     @dataclass(order=True, slots=True)
     class Response(MessageDataclass):
         MESSAGE_ID: ClassVar[uint32] = uint32(0x03E9)
         ticket: int = field(metadata={'type': uint32})
+        username: Optional[str] = field(default=None, metadata={'type': string, 'optional': True})
 
 
 class CannotCreateRoom(ServerMessage):
