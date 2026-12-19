@@ -3,6 +3,7 @@ import abc
 from aiofiles.threadpool.binary import AsyncBufferedIOBase, AsyncBufferedReader
 import asyncio
 from collections.abc import Awaitable, Callable
+from concurrent.futures import ThreadPoolExecutor
 from enum import auto, Enum
 from typing import Optional, TYPE_CHECKING
 import logging
@@ -34,6 +35,7 @@ from ..protocol.messages import (
     PeerInitializationMessage,
     PeerMessage,
     PeerSearchReply,
+    PeerSharesReply,
     ServerMessage,
 )
 from ..log_utils import ConnectionLoggerAdapter
@@ -50,6 +52,24 @@ adapter = ConnectionLoggerAdapter(logger, {})
 
 HEADER_SIZE_OBFUSCATED: int = obfuscation.KEY_SIZE + struct.calcsize('I')
 HEADER_SIZE_UNOBFUSCATED: int = struct.calcsize('I')
+
+MAX_CONCURRENT_LARGE_MESSAGE_DECODES: int = 2
+""":var MAX_CONCURRENT_LARGE_MESSAGE_DECODES: Maximum number of large incoming
+messages decoded concurrently in worker threads. Bounds CPU and memory spikes
+when multiple peers send large compressed messages (e.g. PeerSharesReply) at
+the same time"""
+
+_large_message_decode_executor = ThreadPoolExecutor(
+    max_workers=MAX_CONCURRENT_LARGE_MESSAGE_DECODES,
+    thread_name_prefix='aioslsk-message-decode'
+)
+
+_LARGE_DECODE_PEER_MESSAGE_IDS = frozenset({
+    PeerSharesReply.Request.MESSAGE_ID,
+})
+""":var _LARGE_DECODE_PEER_MESSAGE_IDS: Peer message ids whose incoming decode
+is expensive enough (zlib decompression + large object graphs) to be offloaded
+from the event loop to the bounded worker pool"""
 
 
 class PeerConnectionType:
@@ -403,12 +423,16 @@ class DataConnection(Connection, abc.ABC):
     async def receive_message_object(self) -> Optional[MessageDataclass]:
         """Receives a single message and parses it to a :class:`.MessageDataclass`
 
+        Large messages flagged by :meth:`_should_offload_decode` are decoded
+        in a bounded worker thread pool to keep the event loop responsive;
+        all other messages are decoded on the event loop
+
         :return: The parsed message, ``None`` if the connection returned EOF
         """
         message_data = await self.receive_message()
 
         if message_data:
-            message = self.decode_message_data(message_data)
+            message = await self._decode_incoming_message(message_data)
             adapter.debug(
                 "received message : %s",
                 message,
@@ -555,6 +579,34 @@ class DataConnection(Connection, abc.ABC):
             raise MessageDeserializationError(data, "failed to deserialize message") from exc
 
         return message
+
+    async def _decode_incoming_message(self, message_data: bytes) -> MessageDataclass:
+        """Decode a raw incoming message into a :class:`.MessageDataclass`
+
+        Messages flagged by :meth:`_should_offload_decode` are decoded in the
+        bounded worker thread pool so expensive de-obfuscation, decompression
+        and deserialization do not stall the event loop. The decode itself is
+        unchanged; only the thread it runs on differs. All other messages are
+        decoded synchronously on the event loop, preserving ordering, network
+        state, callbacks and search reply admission
+
+        :param message_data: raw message bytes as read from the connection
+        :return: object of :class:`.MessageDataclass`
+        :raise MessageDeserializationError: raised when deserialization failed
+        """
+        if self._should_offload_decode(message_data):
+            loop = asyncio.get_running_loop()
+            return await loop.run_in_executor(
+                _large_message_decode_executor, self.decode_message_data, message_data
+            )
+
+        return self.decode_message_data(message_data)
+
+    def _should_offload_decode(self, message_data: bytes) -> bool:
+        """Whether the raw incoming message should be decoded in a worker
+        thread instead of on the event loop. The base implementation never
+        offloads; subclasses opt specific message types in"""
+        return False
 
     @abc.abstractmethod
     def deserialize_message(self, message_data: bytes) -> MessageDataclass:
@@ -780,6 +832,47 @@ class PeerConnection(DataConnection):
             await self.send_data(data)
             if callback is not None:
                 callback(data)
+
+    def _peek_message_id(self, message_data: bytes) -> Optional[int]:
+        """Read the message id of a raw incoming message without decoding the
+        full message. Only valid for established peer message connections,
+        where message ids are uint32 values at offset 4 of the plaintext
+
+        On obfuscated connections only the key, length and message id prefix
+        is de-obfuscated, which is cheap. The keystream of a prefix matches
+        the full message keystream for the same bytes, so the peeked id is
+        identical to the id seen by a full decode
+
+        :return: the message id, or ``None`` if the data is too short to
+            contain one
+        """
+        if self.obfuscated:
+            # Raw layout: key (4) + obfuscated length (4) + obfuscated content.
+            # De-obfuscating the first 12 bytes yields the plain length and
+            # message id
+            prefix_size = HEADER_SIZE_OBFUSCATED + HEADER_SIZE_UNOBFUSCATED
+            if len(message_data) < prefix_size:
+                return None
+            header = obfuscation.decode(message_data[:prefix_size])
+            _, message_id = uint32.deserialize(HEADER_SIZE_UNOBFUSCATED, header)
+        else:
+            if len(message_data) < 2 * HEADER_SIZE_UNOBFUSCATED:
+                return None
+            _, message_id = uint32.deserialize(HEADER_SIZE_UNOBFUSCATED, message_data)
+
+        return message_id
+
+    def _should_offload_decode(self, message_data: bytes) -> bool:
+        """Offload the decode of large compressed peer messages
+        (PeerSharesReply) on established peer message connections to the
+        bounded worker pool. Everything else keeps the synchronous on-loop
+        decode path: peer initialization, distributed and transfer
+        connections, and search replies with their on-loop admission check"""
+        if self.connection_state != PeerConnectionState.ESTABLISHED:
+            return False
+        if self.connection_type != PeerConnectionType.PEER:
+            return False
+        return self._peek_message_id(message_data) in _LARGE_DECODE_PEER_MESSAGE_IDS
 
     def deserialize_message(self, message_data: bytes) -> MessageDataclass:
         if self.connection_state == PeerConnectionState.AWAITING_INIT:
