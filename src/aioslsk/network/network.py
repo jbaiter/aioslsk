@@ -17,6 +17,7 @@ from typing import (
 
 from ..constants import (
     DEFAULT_LISTENING_HOST,
+    PEER_ADDRESS_TIMEOUT,
     PEER_INDIRECT_CONNECT_TIMEOUT,
 )
 from .connection import (
@@ -686,15 +687,28 @@ class Network:
         """Requests the peer address for the given ``username`` from the server.
 
         :raise PeerConnectionError: if no IP address or no valid ports were
-            returned
+            returned, or if the request timed out
         """
-        await self.server_connection.send_message(GetPeerAddress.Request(username))
-        _, response = await self.create_server_response_future(
+        response_future = self.create_server_response_future(
             GetPeerAddress.Response,
             fields={
                 'username': username
             }
         )
+        try:
+            await self.server_connection.send_message(
+                GetPeerAddress.Request(username)
+            )
+            try:
+                async with asyncio.timeout(PEER_ADDRESS_TIMEOUT):
+                    _, response = await response_future
+            except TimeoutError as exc:
+                raise PeerConnectionError(
+                    f"timed out waiting for peer address for user : {username}"
+                ) from exc
+        finally:
+            response_future.cancel()
+            self._remove_response_future(response_future)
 
         if response.ip == '0.0.0.0':
             logger.warning("GetPeerAddress : no address returned for username : %s", username)
@@ -1278,6 +1292,8 @@ class Network:
 
         # Complete expected response futures
         for expected_response in self._expected_response_futures:
+            if expected_response.done():
+                continue
             if expected_response.matches(connection, message):
                 expected_response.set_result((connection, message, ))
 

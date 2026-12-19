@@ -1,10 +1,17 @@
+import asyncio
 import pytest
 from unittest.mock import AsyncMock, Mock
 from typing import Optional
 
 from aioslsk.events import EventBus
-from aioslsk.exceptions import ConnectionFailedError, ListeningConnectionFailedError
+from aioslsk.exceptions import (
+    ConnectionFailedError,
+    ConnectionWriteError,
+    ListeningConnectionFailedError,
+    PeerConnectionError,
+)
 from aioslsk.network.network import Network, ListeningConnectionErrorMode
+from aioslsk.protocol.messages import GetPeerAddress
 from aioslsk.settings import Settings
 
 
@@ -131,3 +138,143 @@ class TestNetworkManager:
 
         network.listening_connections[0].disconnect.assert_awaited_once()
         network.listening_connections[1].disconnect.assert_awaited_once()
+
+    def _create_response_network(self) -> Network:
+        network = self._create_network()
+        network.server_connection = network.create_server_connection()
+        return network
+
+    @staticmethod
+    def _peer_address_response() -> GetPeerAddress.Response:
+        return GetPeerAddress.Response(
+            username='peer0',
+            ip='127.0.0.1',
+            port=2234
+        )
+
+    @pytest.mark.parametrize('stale_state', ['done', 'cancelled'])
+    @pytest.mark.asyncio
+    async def test_on_message_received_skips_stale_waiter(
+            self, stale_state: str):
+        network = self._create_response_network()
+        connection = network.server_connection
+        response = self._peer_address_response()
+        stale = network.create_server_response_future(
+            GetPeerAddress.Response,
+            fields={'username': 'peer0'}
+        )
+        if stale_state == 'done':
+            stale.set_result((connection, response))
+        else:
+            stale.cancel()
+        live = network.create_server_response_future(
+            GetPeerAddress.Response,
+            fields={'username': 'peer0'}
+        )
+
+        assert stale in network._expected_response_futures
+
+        await network.on_message_received(response, connection)
+
+        assert live.done()
+        assert live.result() == (connection, response)
+
+    @pytest.mark.asyncio
+    async def test_on_message_received_duplicate_dispatch_ignores_done_waiters(self):
+        network = self._create_response_network()
+        connection = network.server_connection
+        response = self._peer_address_response()
+        first = network.create_server_response_future(
+            GetPeerAddress.Response,
+            fields={'username': 'peer0'}
+        )
+        second = network.create_server_response_future(
+            GetPeerAddress.Response,
+            fields={'username': 'peer0'}
+        )
+
+        await network.on_message_received(response, connection)
+
+        assert first.result() == (connection, response)
+        assert second.result() == (connection, response)
+        assert first in network._expected_response_futures
+        assert second in network._expected_response_futures
+
+        await network.on_message_received(response, connection)
+
+    @pytest.mark.asyncio
+    async def test_get_peer_address_immediate_response_during_send(self):
+        network = self._create_response_network()
+        connection = network.server_connection
+        response = self._peer_address_response()
+
+        async def respond(message):
+            await network.on_message_received(response, connection)
+
+        connection.send_message = AsyncMock(side_effect=respond)
+
+        async with asyncio.timeout(1):
+            result = await network._get_peer_address('peer0')
+
+        assert result == ('127.0.0.1', 2234, None)
+        assert network._expected_response_futures == []
+
+    @pytest.mark.asyncio
+    async def test_get_peer_address_timeout_cleans_up(self, monkeypatch):
+        monkeypatch.setattr(
+            'aioslsk.network.network.PEER_ADDRESS_TIMEOUT',
+            0,
+            raising=False
+        )
+        network = self._create_response_network()
+        network.server_connection.send_message = AsyncMock()
+
+        with pytest.raises(PeerConnectionError, match='peer0') as exc_info:
+            async with asyncio.timeout(1):
+                await network._get_peer_address('peer0')
+
+        assert isinstance(exc_info.value.__cause__, TimeoutError)
+        assert network._expected_response_futures == []
+
+    @pytest.mark.asyncio
+    async def test_get_peer_address_cancellation_cleans_up(self):
+        network = self._create_response_network()
+        connection = network.server_connection
+        send_started = asyncio.Event()
+        block_send = asyncio.Event()
+
+        async def send(message):
+            send_started.set()
+            await block_send.wait()
+
+        connection.send_message = AsyncMock(side_effect=send)
+        task = asyncio.create_task(network._get_peer_address('peer0'))
+
+        async with asyncio.timeout(1):
+            await send_started.wait()
+
+        try:
+            assert len(network._expected_response_futures) == 1
+            waiter = network._expected_response_futures[0]
+        finally:
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+
+        assert waiter.cancelled()
+        assert network._expected_response_futures == []
+
+    @pytest.mark.parametrize(
+        'error',
+        [ConnectionWriteError('send failed'), TimeoutError('send failed')]
+    )
+    @pytest.mark.asyncio
+    async def test_get_peer_address_send_error_cleans_up(self, error: Exception):
+        network = self._create_response_network()
+        network.server_connection.send_message = AsyncMock(side_effect=error)
+
+        with pytest.raises(type(error)) as exc_info:
+            await network._get_peer_address('peer0')
+
+        assert exc_info.value is error
+        assert network._expected_response_futures == []
