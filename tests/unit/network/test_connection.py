@@ -26,6 +26,9 @@ from aioslsk.network.connection import (
 from aioslsk.network.network import Network
 
 from asyncio import CancelledError, IncompleteReadError, TimeoutError
+import asyncio
+import gc
+import logging
 import pytest
 from unittest.mock import AsyncMock, call, Mock, patch
 
@@ -324,6 +327,102 @@ class TestDataConnection:
                 await connection.send_message(expected_message)
 
         connection.disconnect.assert_awaited_once_with(CloseReason.TIMEOUT)
+
+    # queue_message
+    @pytest.mark.asyncio
+    async def test_queueMessage_success(self, network: Network):
+        connection = self._create_connection(network)
+        connection._writer = Mock()
+        connection._writer.write = Mock()
+        connection._writer.drain = AsyncMock()
+
+        task = connection.queue_message(b'data')
+        await task
+        await asyncio.sleep(0)  # run the done callback
+
+        connection._writer.write.assert_called_once_with(b'data')
+        assert task not in connection._queued_messages
+
+    @pytest.mark.asyncio
+    async def test_queueMessage_sendFailureAwaited_shouldStillRaise(self, network: Network):
+        connection = self._create_connection(network)
+        connection._writer = Mock()
+        connection._writer.write = Mock()
+        connection._writer.drain = AsyncMock(side_effect=OSError)
+        connection.disconnect = AsyncMock()
+
+        task = connection.queue_message(b'data')
+
+        with pytest.raises(ConnectionWriteError):
+            await task
+
+        connection.disconnect.assert_awaited_once_with(CloseReason.WRITE_ERROR)
+
+    @pytest.mark.asyncio
+    async def test_queueMessage_sendFailureNotAwaited_shouldNotReachLoopExceptionHandler(
+            self, network: Network, caplog):
+        """A failed queued send that nobody awaits must be retrieved and logged
+        by the done callback, instead of ending up as 'Task exception was never
+        retrieved' on the loop exception handler (VOLIERE-3/14/20/22)"""
+        connection = self._create_connection(network)
+        connection._writer = Mock()
+        connection._writer.write = Mock()
+        connection._writer.drain = AsyncMock(side_effect=OSError)
+        connection.disconnect = AsyncMock()
+
+        loop = asyncio.get_running_loop()
+        previous_handler = loop.get_exception_handler()
+        contexts = []
+        loop.set_exception_handler(lambda loop, context: contexts.append(context))
+
+        try:
+            with caplog.at_level(logging.WARNING, logger='aioslsk.network.connection'):
+                task = connection.queue_message(b'data')
+                while not task.done():
+                    await asyncio.sleep(0)
+                await asyncio.sleep(0)  # run the done callback
+
+                assert task not in connection._queued_messages
+
+                # Drop the last reference; asyncio reports unretrieved task
+                # exceptions from the task destructor
+                del task
+                gc.collect()
+                await asyncio.sleep(0)
+        finally:
+            loop.set_exception_handler(previous_handler)
+
+        assert not [c for c in contexts if 'never retrieved' in c.get('message', '')]
+        assert any(
+            'failed to send queued message' in r.getMessage() for r in caplog.records)
+
+    @pytest.mark.asyncio
+    async def test_queueMessage_cancelled_shouldNotLogFailure(self, network: Network, caplog):
+        connection = self._create_connection(network)
+        connection._writer = Mock()
+        connection._writer.write = Mock()
+        connection.disconnect = AsyncMock()
+
+        drain_started = asyncio.Event()
+
+        async def blocking_drain():
+            drain_started.set()
+            await asyncio.Event().wait()
+
+        connection._writer.drain = blocking_drain
+
+        with caplog.at_level(logging.WARNING, logger='aioslsk.network.connection'):
+            task = connection.queue_message(b'data')
+            await drain_started.wait()
+            task.cancel()
+            while not task.done():
+                await asyncio.sleep(0)
+            await asyncio.sleep(0)  # run the done callback
+
+        assert task.cancelled()
+        assert task not in connection._queued_messages
+        assert not [
+            r for r in caplog.records if 'failed to send queued message' in r.getMessage()]
 
     # helpers
     def _create_connection(self, network, state: ConnectionState = ConnectionState.CONNECTED) -> DataConnection:
@@ -634,6 +733,21 @@ class TestListeningConnection:
         assert peer_connection.incoming is True
         assert PeerConnectionType.PEER == peer_connection.connection_type
         assert peer_connection.obfuscated is obfuscated
+
+    @pytest.mark.asyncio
+    async def test_accept_peerAlreadyDisconnected_shouldCloseWriterAndIgnore(self, network):
+        """A peer that resets before the connection is accepted leaves a closed
+        transport; get_extra_info('peername') then returns None and must not
+        raise a TypeError out of the accept callback (VOLIERE-2)"""
+        connection = self._create_connection(network)
+
+        reader, writer = Mock(), Mock()
+        writer.get_extra_info = Mock(return_value=None)
+
+        await connection.accept(reader, writer)
+
+        writer.close.assert_called_once()
+        connection.network.on_peer_accepted.assert_not_awaited()
 
     def _validate_disconnected(self, connection: ListeningConnection, server_mock: Mock):
         server_mock.close.assert_called_once()

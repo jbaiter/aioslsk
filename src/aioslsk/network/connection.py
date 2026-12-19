@@ -192,7 +192,16 @@ class ListeningConnection(Connection):
         await self.set_state(ConnectionState.CONNECTED)
 
     async def accept(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
-        hostname, port = writer.get_extra_info('peername')
+        peername = writer.get_extra_info('peername')
+        if peername is None:
+            # The peer already disconnected (e.g. reset) before the connection
+            # was accepted; a closed transport no longer reports a peername
+            adapter.debug(
+                "accepted connection already closed by peer, ignoring", extra=self.__dict__)
+            writer.close()
+            return
+
+        hostname, port = peername
 
         adapter.debug(
             "accepted connection : %s:%d", hostname, port, extra=self.__dict__)
@@ -473,8 +482,24 @@ class DataConnection(Connection, abc.ABC):
             name=f'queue-message-task-{task_counter()}'
         )
         self._queued_messages.append(task)
-        task.add_done_callback(self._queued_messages.remove)
+        task.add_done_callback(self._on_queued_message_done)
         return task
+
+    def _on_queued_message_done(self, task: asyncio.Task):
+        """Collects the outcome of a queued message task. Callers that don't
+        await the returned task would otherwise leave a failure unretrieved,
+        making asyncio report 'Task exception was never retrieved' on the loop
+        exception handler. Callers that do await the task still see the
+        exception raised"""
+        self._queued_messages.remove(task)
+
+        if task.cancelled():
+            return
+
+        exception = task.exception()
+        if exception is not None:
+            adapter.warning(
+                "failed to send queued message : %r", exception, extra=self.__dict__)
 
     def queue_messages(self, *messages: bytes | MessageDataclass) -> list[asyncio.Task]:
         return [
