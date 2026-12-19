@@ -1345,13 +1345,17 @@ class TransferManager(BaseManager):
                     transfer = await self._add_upload(username, filename)
 
                 except (FileNotFoundError, FileNotSharedError):
-                    await connection.send_message(
-                        PeerTransferReply.Request(
-                            ticket=ticket,
-                            allowed=False,
-                            reason=FailReason.FILE_NOT_SHARED
+                    try:
+                        await connection.send_message(
+                            PeerTransferReply.Request(
+                                ticket=ticket,
+                                allowed=False,
+                                reason=FailReason.FILE_NOT_SHARED
+                            )
                         )
-                    )
+                    except ConnectionWriteError:
+                        logger.warning(
+                            "failed to send transfer reply for ticket %d to %s", ticket, username)
 
                 else:
                     # Send before queueing: queueing will trigger the transfer
@@ -1376,13 +1380,17 @@ class TransferManager(BaseManager):
                 )
                 if not shared_item:
                     await transfer.state.fail(FailReason.FILE_NOT_SHARED)
-                    await connection.send_message(
-                        PeerTransferReply.Request(
-                            ticket=ticket,
-                            allowed=False,
-                            reason=FailReason.FILE_NOT_SHARED
+                    try:
+                        await connection.send_message(
+                            PeerTransferReply.Request(
+                                ticket=ticket,
+                                allowed=False,
+                                reason=FailReason.FILE_NOT_SHARED
+                            )
                         )
-                    )
+                    except ConnectionWriteError:
+                        logger.warning(
+                            "failed to send transfer reply for ticket %d to %s", ticket, username)
                     return
 
                 # If the state of transfer is PAUSED, ABORTED, COMPLETE, QUEUED:
@@ -1403,13 +1411,17 @@ class TransferManager(BaseManager):
                 reason = fail_reason_map.get(transfer.state.VALUE, None)
 
                 if reason:
-                    await connection.send_message(
-                        PeerTransferReply.Request(
-                            ticket=ticket,
-                            allowed=False,
-                            reason=reason
+                    try:
+                        await connection.send_message(
+                            PeerTransferReply.Request(
+                                ticket=ticket,
+                                allowed=False,
+                                reason=reason
+                            )
                         )
-                    )
+                    except ConnectionWriteError:
+                        logger.warning(
+                            "failed to send transfer reply for ticket %d to %s", ticket, username)
 
         else:
             # Request to download (other peer is offering to upload a file)
@@ -1456,13 +1468,17 @@ class TransferManager(BaseManager):
                     )
                     return
 
-            await connection.send_message(
-                PeerTransferReply.Request(
-                    ticket=ticket,
-                    allowed=False,
-                    reason=reason
+            try:
+                await connection.send_message(
+                    PeerTransferReply.Request(
+                        ticket=ticket,
+                        allowed=False,
+                        reason=reason
+                    )
                 )
-            )
+            except ConnectionWriteError:
+                logger.warning(
+                    "failed to send transfer reply for ticket %d to %s", ticket, username)
 
     @on_message(PeerPlaceInQueueRequest.Request)
     async def _on_peer_place_in_queue_request(

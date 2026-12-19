@@ -953,6 +953,120 @@ class TestTransferManager:
             download, connection, message
         )
 
+    @pytest.mark.asyncio
+    async def test_onPeerTransferRequest_existingUpload_replyWriteError_shouldNotRaise(
+            self, manager: TransferManager):
+        """VOLIERE-17: the peer reset the connection before the refusal reply
+        could be written; the ConnectionWriteError must not propagate to the
+        event bus"""
+        manager.on_transfer_state_changed = AsyncMock()
+        username = 'downloader0'
+        ticket = 123
+
+        connection = self._create_peer_connection(manager, username)
+        connection.send_message = AsyncMock(side_effect=ConnectionWriteError('write failed'))
+
+        shared_item = self._create_shared_item()
+        manager._shares_manager.find_shared_item = AsyncMock(return_value=shared_item)
+
+        self._create_upload(manager, username, TransferState.QUEUED, shared_item)
+
+        message = PeerTransferRequest.Request(
+            direction=TransferDirection.UPLOAD.value,
+            ticket=ticket,
+            filename=shared_item.get_remote_path()
+        )
+        await manager._on_peer_transfer_request(message, connection)
+
+        connection.send_message.assert_awaited_once_with(
+            PeerTransferReply.Request(
+                ticket=ticket,
+                allowed=False,
+                reason=FailReason.QUEUED
+            )
+        )
+
+    @pytest.mark.asyncio
+    async def test_onPeerTransferRequest_existingUpload_noSharedItem_replyWriteError_shouldNotRaise(
+            self, manager: TransferManager):
+        manager.on_transfer_state_changed = AsyncMock()
+        username = 'downloader0'
+        ticket = 123
+
+        connection = self._create_peer_connection(manager, username)
+        connection.send_message = AsyncMock(side_effect=ConnectionWriteError('write failed'))
+
+        shared_item = self._create_shared_item()
+        manager._shares_manager.find_shared_item = AsyncMock(return_value=None)
+
+        upload = self._create_upload(manager, username, TransferState.QUEUED, shared_item)
+
+        message = PeerTransferRequest.Request(
+            direction=TransferDirection.UPLOAD.value,
+            ticket=ticket,
+            filename=shared_item.get_remote_path()
+        )
+        await manager._on_peer_transfer_request(message, connection)
+
+        manager.on_transfer_state_changed.assert_awaited_once_with(
+            upload,
+            TransferState.QUEUED,
+            TransferState.FAILED
+        )
+
+    @pytest.mark.asyncio
+    async def test_onPeerTransferRequest_nonExistingUpload_replyWriteError_shouldNotRaise(
+            self, manager: TransferManager):
+        username = 'downloader0'
+        ticket = 123
+
+        connection = self._create_peer_connection(manager, username)
+        connection.send_message = AsyncMock(side_effect=ConnectionWriteError('write failed'))
+
+        manager._shares_manager.get_shared_item = AsyncMock(side_effect=FileNotSharedError)
+
+        message = PeerTransferRequest.Request(
+            direction=TransferDirection.UPLOAD.value,
+            ticket=ticket,
+            filename=DEFAULT_FILENAME
+        )
+        await manager._on_peer_transfer_request(message, connection)
+
+        connection.send_message.assert_awaited_once_with(
+            PeerTransferReply.Request(
+                ticket=ticket,
+                allowed=False,
+                reason=FailReason.FILE_NOT_SHARED
+            )
+        )
+
+    @pytest.mark.asyncio
+    async def test_onPeerTransferRequest_nonExistingDownload_replyWriteError_shouldNotRaise(
+            self, manager: TransferManager):
+        manager.on_transfer_state_changed = AsyncMock()
+        username = 'uploader'
+        ticket = 123
+
+        connection = self._create_peer_connection(manager, username)
+        connection.send_message = AsyncMock(side_effect=ConnectionWriteError('write failed'))
+
+        shared_item = self._create_shared_item()
+
+        message = PeerTransferRequest.Request(
+            direction=TransferDirection.DOWNLOAD.value,
+            ticket=ticket,
+            filename=shared_item.get_remote_path()
+        )
+        await manager._on_peer_transfer_request(message, connection)
+
+        connection.send_message.assert_awaited_once_with(
+            PeerTransferReply.Request(
+                ticket=ticket,
+                allowed=False,
+                reason=FailReason.CANCELLED
+            )
+        )
+
     def _create_upload(
             self, manager: TransferManager, username: str, state: TransferState.State,
             shared_item: SharedItem) -> Transfer:
