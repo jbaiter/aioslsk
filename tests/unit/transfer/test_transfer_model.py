@@ -138,3 +138,26 @@ class TestTransfer:
 
         assert unpickled_transfer == transfer
         assert unpickled_transfer.abort_reason == expected_reason
+
+    @pytest.mark.parametrize(
+        'task_attr,callback_name',
+        [
+            ('_remotely_queue_task', '_remotely_queue_task_complete'),
+            ('_transfer_task', '_transfer_task_complete'),
+        ]
+    )
+    def test_taskComplete_staleTask_shouldNotClearCurrentTask(
+            self, task_attr: str, callback_name: str):
+        transfer = Transfer(None, None, TransferDirection.DOWNLOAD)
+        stale_task = MagicMock()
+        current_task = MagicMock()
+        setattr(transfer, task_attr, current_task)
+
+        callback = getattr(transfer, callback_name)
+        callback(stale_task)
+
+        assert getattr(transfer, task_attr) is current_task
+
+        callback(current_task)
+
+        assert getattr(transfer, task_attr) is None

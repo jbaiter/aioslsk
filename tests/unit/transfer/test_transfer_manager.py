@@ -1,4 +1,5 @@
 import asyncio
+import logging
 import os
 from typing import Optional
 from unittest.mock import AsyncMock, Mock, MagicMock, patch
@@ -26,7 +27,10 @@ from aioslsk.transfer.state import (
     AbortedState,
     CompleteState,
     DownloadingState,
+    FailedState,
+    IncompleteState,
     InitializingState,
+    PausedState,
     QueuedState,
     TransferState,
     UploadingState,
@@ -390,6 +394,195 @@ class TestTransferManager:
         manager._user_manager.untrack_user.assert_awaited_once_with(
             'user0', TrackingFlag.TRANSFER
         )
+
+    @pytest.mark.asyncio
+    async def test_manageTransfers_remoteQueueInFlight_shouldNotScheduleDuplicate(
+            self, manager: TransferManager):
+        transfer = Transfer(DEFAULT_USERNAME, DEFAULT_FILENAME, TransferDirection.DOWNLOAD)
+        transfer.state = QueuedState(transfer)
+        manager._transfers = [transfer]
+        send_started = asyncio.Event()
+        finish_send = asyncio.Event()
+
+        async def send_peer_messages(*args, **kwargs):
+            send_started.set()
+            await finish_send.wait()
+
+        manager._network.send_peer_messages = AsyncMock(side_effect=send_peer_messages)
+
+        manager.manage_transfers()
+        first_task = transfer._remotely_queue_task
+        assert first_task is not None
+        await send_started.wait()
+
+        manager.manage_transfers()
+        second_task = transfer._remotely_queue_task
+        try:
+            assert second_task is first_task
+            await asyncio.sleep(0)
+            assert manager._network.send_peer_messages.await_count == 1
+        finally:
+            finish_send.set()
+            await asyncio.gather(
+                *[task for task in (first_task, second_task) if task is not None],
+                return_exceptions=True
+            )
+
+    @pytest.mark.asyncio
+    async def test_manageTransfers_uploadInFlight_shouldNotScheduleDuplicate(
+            self, manager: TransferManager):
+        transfer = Transfer(DEFAULT_USERNAME, DEFAULT_FILENAME, TransferDirection.UPLOAD)
+        transfer.state = QueuedState(transfer)
+        manager._transfers = [transfer]
+        initialize_started = asyncio.Event()
+        finish_initialize = asyncio.Event()
+
+        async def initialize_upload(*args, **kwargs):
+            initialize_started.set()
+            await finish_initialize.wait()
+
+        manager._initialize_upload = AsyncMock(side_effect=initialize_upload)
+
+        manager.manage_transfers()
+        first_task = transfer._transfer_task
+        assert first_task is not None
+        await initialize_started.wait()
+
+        manager.manage_transfers()
+        second_task = transfer._transfer_task
+        try:
+            assert second_task is first_task
+            await asyncio.sleep(0)
+            assert manager._initialize_upload.await_count == 1
+        finally:
+            finish_initialize.set()
+            await asyncio.gather(
+                *[task for task in (first_task, second_task) if task is not None],
+                return_exceptions=True
+            )
+
+    @pytest.mark.asyncio
+    async def test_queueRemotely_failureQueued_shouldNotAttemptInvalidTransition(
+            self, manager: TransferManager, caplog):
+        transfer = Transfer(DEFAULT_USERNAME, DEFAULT_FILENAME, TransferDirection.DOWNLOAD)
+        transfer.state = QueuedState(transfer)
+        manager._network.send_peer_messages = AsyncMock(
+            side_effect=ConnectionWriteError('write error')
+        )
+
+        with caplog.at_level(logging.WARNING, logger='aioslsk.transfer.state'):
+            await manager._queue_remotely(transfer)
+
+        assert transfer.state.VALUE == TransferState.QUEUED
+        assert 'attempted to make undefined state transition' not in caplog.text
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('state_cls', [IncompleteState, FailedState])
+    async def test_queueRemotely_failureRetryableState_shouldQueue(
+            self, manager: TransferManager, state_cls):
+        transfer = Transfer(DEFAULT_USERNAME, DEFAULT_FILENAME, TransferDirection.DOWNLOAD)
+        transfer.state = state_cls(transfer)
+        manager._network.send_peer_messages = AsyncMock(
+            side_effect=ConnectionWriteError('write error')
+        )
+
+        await manager._queue_remotely(transfer)
+
+        assert transfer.state.VALUE == TransferState.QUEUED
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        'state_cls,expected_state',
+        [(PausedState, TransferState.PAUSED), (AbortedState, TransferState.ABORTED)]
+    )
+    async def test_queueRemotely_failureAfterStateChange_shouldNotRequeue(
+            self, manager: TransferManager, state_cls, expected_state):
+        transfer = Transfer(DEFAULT_USERNAME, DEFAULT_FILENAME, TransferDirection.DOWNLOAD)
+        transfer.state = QueuedState(transfer)
+        send_started = asyncio.Event()
+        fail_send = asyncio.Event()
+
+        async def send_peer_messages(*args, **kwargs):
+            send_started.set()
+            await fail_send.wait()
+            raise ConnectionWriteError('write error')
+
+        manager._network.send_peer_messages = AsyncMock(side_effect=send_peer_messages)
+        task = asyncio.create_task(manager._queue_remotely(transfer))
+        await send_started.wait()
+        transfer.state = state_cls(transfer)
+        fail_send.set()
+        await task
+
+        assert transfer.state.VALUE == expected_state
+
+    @pytest.mark.asyncio
+    async def test_queueRemotely_successAfterStateChange_shouldNotSetRemotelyQueued(
+            self, manager: TransferManager):
+        transfer = Transfer(DEFAULT_USERNAME, DEFAULT_FILENAME, TransferDirection.DOWNLOAD)
+        transfer.state = QueuedState(transfer)
+        send_started = asyncio.Event()
+        finish_send = asyncio.Event()
+
+        async def send_peer_messages(*args, **kwargs):
+            send_started.set()
+            await finish_send.wait()
+
+        manager._network.send_peer_messages = AsyncMock(side_effect=send_peer_messages)
+        task = asyncio.create_task(manager._queue_remotely(transfer))
+        await send_started.wait()
+        transfer.state = AbortedState(transfer)
+        finish_send.set()
+        await task
+
+        assert transfer.remotely_queued is False
+
+    @pytest.mark.asyncio
+    async def test_requestPlaceInQueue_registersResponseBeforeSending(
+            self, manager: TransferManager):
+        transfer = Transfer(DEFAULT_USERNAME, DEFAULT_FILENAME, TransferDirection.DOWNLOAD)
+        response = PeerPlaceInQueueReply.Request(DEFAULT_FILENAME, 10)
+        response_future = asyncio.Future()
+        create_response_future = Mock(return_value=response_future)
+        manager._network.create_peer_response_future = create_response_future
+
+        async def send_peer_messages(*args, **kwargs):
+            assert create_response_future.call_count == 1
+            response_future.set_result((None, response))
+
+        manager._network.send_peer_messages = AsyncMock(side_effect=send_peer_messages)
+
+        assert await manager.request_place_in_queue(transfer) == 10
+
+    @pytest.mark.asyncio
+    async def test_requestPlaceInQueue_sendFailure_cancelsResponseFuture(
+            self, manager: TransferManager):
+        transfer = Transfer(DEFAULT_USERNAME, DEFAULT_FILENAME, TransferDirection.DOWNLOAD)
+        response_future = asyncio.Future()
+        create_response_future = Mock(return_value=response_future)
+        manager._network.create_peer_response_future = create_response_future
+        manager._network.send_peer_messages = AsyncMock(
+            side_effect=ConnectionWriteError('write error')
+        )
+
+        with pytest.raises(RequestPlaceFailedError):
+            await manager.request_place_in_queue(transfer)
+
+        create_response_future.assert_called_once()
+        assert response_future.cancelled()
+
+    @pytest.mark.asyncio
+    async def test_requestPlaceInQueue_timeout_cancelsResponseFuture(
+            self, manager: TransferManager):
+        transfer = Transfer(DEFAULT_USERNAME, DEFAULT_FILENAME, TransferDirection.DOWNLOAD)
+        response_future = asyncio.Future()
+        manager._network.create_peer_response_future = Mock(return_value=response_future)
+
+        with pytest.raises(RequestPlaceFailedError):
+            with patch('asyncio.timeout', side_effect=asyncio.TimeoutError()):
+                await manager.request_place_in_queue(transfer)
+
+        assert response_future.cancelled()
 
     @pytest.mark.asyncio
     async def test_requestPlaceInQueue(self, manager: TransferManager):

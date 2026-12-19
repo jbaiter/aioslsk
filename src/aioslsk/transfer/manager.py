@@ -547,6 +547,9 @@ class TransferManager(BaseManager):
 
         # Downloads will just get remotely queued
         for download in downloads:
+            if download._remotely_queue_task is not None:
+                continue
+
             download._remotely_queue_task = asyncio.create_task(
                 self._queue_remotely(download),
                 name=f'queue-remotely-{task_counter()}'
@@ -557,6 +560,9 @@ class TransferManager(BaseManager):
 
         # Uploads should be initialized and uploaded if possible
         for upload in uploads[:free_upload_slots]:
+            if upload._transfer_task is not None:
+                continue
+
             upload._transfer_task = asyncio.create_task(
                 self._initialize_upload(upload),
                 name=f'initialize-upload-{task_counter()}'
@@ -709,6 +715,18 @@ class TransferManager(BaseManager):
         """Remotely queue the given transfer. If the message was successfully
         delivered the ``remotely_queued`` flag will be set for the transfer
         """
+        queue_task = transfer._remotely_queue_task
+        current_task = asyncio.current_task()
+        if queue_task is not None and queue_task is not current_task:
+            return
+
+        state = transfer.state
+        if state.VALUE not in (
+                TransferState.QUEUED, TransferState.INCOMPLETE, TransferState.FAILED):
+            return
+        if state.VALUE == TransferState.FAILED and transfer.fail_reason is not None:
+            return
+
         logger.debug("attempting to queue transfer remotely : %s", transfer)
         try:
             await self._network.send_peer_messages(
@@ -717,11 +735,18 @@ class TransferManager(BaseManager):
             )
 
         except (ConnectionWriteError, PeerConnectionError) as exc:
+            if transfer._remotely_queue_task is not queue_task or transfer.state is not state:
+                return
+
             logger.debug("failed to queue transfer remotely : %s : %r", transfer, exc)
             transfer.increase_queue_attempts()
-            await transfer.state.queue()
+            if state.VALUE != TransferState.QUEUED:
+                await transfer.state.queue()
 
         else:
+            if transfer._remotely_queue_task is not queue_task or transfer.state is not state:
+                return
+
             transfer.remotely_queued = True
             transfer.reset_queue_attempts()
             self.request_management_cycle(_RequestFlag.TRANSFER_CHANGE)
@@ -734,32 +759,38 @@ class TransferManager(BaseManager):
         :raise RequestPlaceFailedError: when the request failed to send to the
             peer or waiting for a response timed out
         """
-        try:
-            await self._network.send_peer_messages(
-                transfer.username,
-                PeerPlaceInQueueRequest.Request(transfer.remote_path)
+        response_future = asyncio.ensure_future(
+            self._network.create_peer_response_future(
+                peer=transfer.username,
+                message_class=PeerPlaceInQueueReply.Request,
+                fields={
+                    'filename': transfer.remote_path
+                }
             )
-        except ConnectionWriteError:
-            logger.info("failed to request place in queue of transfer : %s", transfer)
-            raise RequestPlaceFailedError("failed to request place in queue")
-
+        )
         try:
-            async with asyncio.timeout(15):
-                _, response = await self._network.create_peer_response_future(
-                    peer=transfer.username,
-                    message_class=PeerPlaceInQueueReply.Request,
-                    fields={
-                        'filename': transfer.remote_path
-                    }
+            try:
+                await self._network.send_peer_messages(
+                    transfer.username,
+                    PeerPlaceInQueueRequest.Request(transfer.remote_path)
                 )
-        except asyncio.TimeoutError:
-            logger.warning(
-                "timeout receiving response to place in queue for transfer : %s", transfer)
-            raise RequestPlaceFailedError("failed to request place in queue")
+            except ConnectionWriteError:
+                logger.info("failed to request place in queue of transfer : %s", transfer)
+                raise RequestPlaceFailedError("failed to request place in queue")
 
-        else:
-            transfer.place_in_queue = response.place
-            return response.place
+            try:
+                async with asyncio.timeout(15):
+                    _, response = await response_future
+            except asyncio.TimeoutError:
+                logger.warning(
+                    "timeout receiving response to place in queue for transfer : %s", transfer)
+                raise RequestPlaceFailedError("failed to request place in queue")
+        finally:
+            if not response_future.done():
+                response_future.cancel()
+
+        transfer.place_in_queue = response.place
+        return response.place
 
     async def _initialize_download(
             self, transfer: Transfer, peer_connection: PeerConnection,
