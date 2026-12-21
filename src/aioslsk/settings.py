@@ -68,6 +68,18 @@ class ListeningSettings(BaseModel, validate_assignment=True):
 class PeerSettings(BaseModel, validate_assignment=True):
     obfuscate: bool = False
     connect_mode: PeerConnectMode = PeerConnectMode.RACE
+    max_concurrent_connects: int = Field(default=48, ge=0)
+    """Maximum outgoing peer TCP connect attempts in flight (0: unlimited)"""
+    max_connects_per_second: float = Field(default=20, ge=0)
+    """Maximum new outgoing peer TCP connect attempts per second (0: unlimited)"""
+    max_queued_connect_requests: int = Field(default=256, ge=0)
+    """Maximum queued peer (P) ConnectToPeer requests from other peers waiting
+    for admission; further requests are refused immediately (0: unlimited)
+    """
+    connect_request_max_wait: float = Field(default=20, ge=0)
+    """Seconds a ConnectToPeer request may wait for admission before it is
+    refused; the requesting peer stops waiting eventually (0: no limit)
+    """
 
 
 class NetworkLimitSettings(BaseModel, validate_assignment=True):

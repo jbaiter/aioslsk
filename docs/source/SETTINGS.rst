@@ -97,6 +97,29 @@ Network
 | network.limits.download_speed_kbps | integer | Download speed limit in kbps (0 = no limit)                                                       | 0                  |
 +------------------------------------+---------+---------------------------------------------------------------------------------------------------+--------------------+
 
+Peer connection admission
+-------------------------
+
+Outgoing peer TCP connection attempts are admission controlled so that bursts
+of ``ConnectToPeer`` requests (for example replies to a broad search) cannot
+flood routers with new connections. Connections we initiate ourselves and file
+connections are served first, distributed connections requested by other peers
+next, and peer connections requested by other peers (mostly search replies)
+last. Only the TCP connect phase holds an admission slot.
+
+* ``network.peer.max_concurrent_connects`` (integer, default ``48``): maximum
+  outgoing connect attempts in flight. ``0`` disables the limit
+* ``network.peer.max_connects_per_second`` (float, default ``20``): maximum new
+  outgoing connect attempts per second. ``0`` disables the limit
+* ``network.peer.max_queued_connect_requests`` (integer, default ``256``):
+  maximum peer (``P``) ``ConnectToPeer`` requests waiting for admission.
+  Further requests are answered with ``CannotConnect`` immediately. ``0``
+  disables the limit
+* ``network.peer.connect_request_max_wait`` (float, default ``20``): seconds a
+  ``ConnectToPeer`` request may wait for admission before it is answered with
+  ``CannotConnect``. ``0`` disables the limit
+
+
 
 Sharing
 -------

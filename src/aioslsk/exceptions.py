@@ -101,6 +101,13 @@ class PeerConnectionError(NetworkError):
     pass
 
 
+class ConnectionAdmissionError(PeerConnectionError):
+    """Raised when an outgoing peer connection attempt was not admitted
+    because of the configured connection limits
+    """
+    pass
+
+
 class ConnectionFailedError(NetworkError):
     pass
 
