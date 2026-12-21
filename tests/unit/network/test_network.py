@@ -278,3 +278,165 @@ class TestNetworkManager:
 
         assert exc_info.value is error
         assert network._expected_response_futures == []
+
+
+class TestConnectAdmissionIntegration:
+
+    def _create_network(self, **peer_settings) -> Network:
+        settings = Settings(**DEFAULT_SETTINGS)
+        for key, value in peer_settings.items():
+            setattr(settings.network.peer, key, value)
+        network = Network(settings, EventBus())
+        network.server_connection = Mock()
+        network.server_connection.send_message = AsyncMock()
+        return network
+
+    def _connect_to_peer(self, ticket: int, typ: str = 'P'):
+        from aioslsk.protocol.messages import ConnectToPeer
+        return ConnectToPeer.Response(
+            username=f'peer{ticket}', typ=typ, ip='1.2.3.4', port=1234,
+            ticket=ticket, privileged=False, obfuscated_port_amount=0,
+            obfuscated_port=0
+        )
+
+    @pytest.mark.parametrize(
+        'typ,requested_by_peer,expected',
+        [
+            ('P', False, 0),
+            ('F', False, 0),
+            ('D', False, 0),
+            ('F', True, 0),
+            ('D', True, 1),
+            ('P', True, 2),
+        ]
+    )
+    def test_connectPriority(self, typ: str, requested_by_peer: bool, expected: int):
+        assert Network._connect_priority(typ, requested_by_peer) == expected
+
+    def test_settingsConfigureAdmission(self):
+        network = self._create_network(
+            max_concurrent_connects=3,
+            max_connects_per_second=4,
+            max_queued_connect_requests=5,
+        )
+        assert network.connect_admission.max_concurrent == 3
+        assert network.connect_admission.rate == 4
+        assert network.connect_admission.max_queued_low == 5
+
+    @pytest.mark.asyncio
+    async def test_handleConnectToPeer_boundsConcurrentConnects(self, monkeypatch):
+        from aioslsk.network.connection import PeerConnection
+
+        network = self._create_network(
+            max_concurrent_connects=2,
+            max_connects_per_second=0,
+            max_queued_connect_requests=0,
+            connect_request_max_wait=0,
+        )
+        in_flight = 0
+        peak = 0
+        gate = asyncio.Event()
+
+        async def fake_connect(self, timeout=None):
+            nonlocal in_flight, peak
+            in_flight += 1
+            peak = max(peak, in_flight)
+            await gate.wait()
+            in_flight -= 1
+
+        monkeypatch.setattr(PeerConnection, 'connect', fake_connect)
+        monkeypatch.setattr(PeerConnection, 'send_message', AsyncMock())
+
+        tasks = [
+            asyncio.create_task(network._handle_connect_to_peer(self._connect_to_peer(idx)))
+            for idx in range(6)
+        ]
+        for _ in range(10):
+            await asyncio.sleep(0)
+
+        assert peak == 2
+        # Queued requests have not created connections yet
+        assert len(network.peer_connections) == 2
+
+        gate.set()
+        await asyncio.wait_for(asyncio.gather(*tasks), 1)
+        assert peak == 2
+        assert network.connect_admission.stats.active == 0
+        assert network.connect_admission.stats.admitted == 6
+
+    @pytest.mark.asyncio
+    async def test_handleConnectToPeer_queueFull_sendsCannotConnect(self, monkeypatch):
+        from aioslsk.exceptions import ConnectionAdmissionError
+        from aioslsk.network.connection import PeerConnection
+        from aioslsk.protocol.messages import CannotConnect
+
+        network = self._create_network(
+            max_concurrent_connects=1,
+            max_connects_per_second=0,
+            max_queued_connect_requests=1,
+        )
+        gate = asyncio.Event()
+
+        async def fake_connect(self, timeout=None):
+            await gate.wait()
+
+        monkeypatch.setattr(PeerConnection, 'connect', fake_connect)
+        monkeypatch.setattr(PeerConnection, 'send_message', AsyncMock())
+
+        tasks = [
+            asyncio.create_task(network._handle_connect_to_peer(self._connect_to_peer(idx)))
+            for idx in range(2)
+        ]
+        for _ in range(5):
+            await asyncio.sleep(0)
+
+        with pytest.raises(ConnectionAdmissionError):
+            await network._handle_connect_to_peer(self._connect_to_peer(99))
+
+        network.server_connection.send_message.assert_awaited_once_with(
+            CannotConnect.Request(ticket=99, username='peer99'))
+        assert len(network.peer_connections) == 1
+
+        # File connections are queued, not refused
+        file_task = asyncio.create_task(
+            network._handle_connect_to_peer(self._connect_to_peer(100, typ='F')))
+        for _ in range(5):
+            await asyncio.sleep(0)
+        assert not file_task.done()
+
+        gate.set()
+        await asyncio.wait_for(asyncio.gather(*tasks, file_task), 1)
+
+    @pytest.mark.asyncio
+    async def test_handleConnectToPeer_connectFailure_releasesSlot(self, monkeypatch):
+        from aioslsk.network.connection import PeerConnection
+
+        network = self._create_network(max_concurrent_connects=1)
+
+        async def fake_connect(self, timeout=None):
+            raise ConnectionFailedError('boom')
+
+        monkeypatch.setattr(PeerConnection, 'connect', fake_connect)
+
+        with pytest.raises(PeerConnectionError):
+            await network._handle_connect_to_peer(self._connect_to_peer(1))
+        assert network.connect_admission.stats.active == 0
+
+    @pytest.mark.asyncio
+    async def test_makeDirectConnection_holdsSlotOnlyDuringConnect(self, monkeypatch):
+        from aioslsk.network.connection import PeerConnection
+
+        network = self._create_network(max_concurrent_connects=1)
+        observed = []
+
+        async def fake_connect(self, timeout=None):
+            observed.append(network.connect_admission.stats.active)
+
+        async def fake_send(self, message):
+            observed.append(network.connect_admission.stats.active)
+
+        monkeypatch.setattr(PeerConnection, 'connect', fake_connect)
+        monkeypatch.setattr(PeerConnection, 'send_message', fake_send)
+
+        await network._make_direct_connection(1, 'peer1', 'P', ip='1.2.3.4', port=1234)
+        assert observed == [1, 0]

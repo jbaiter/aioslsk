@@ -7,6 +7,7 @@ import enum
 from functools import partial
 from ipaddress import IPv4Address
 import logging
+import time
 from typing import (
     Any,
     Generic,
@@ -32,6 +33,7 @@ from .connection import (
     ServerConnection,
 )
 from ..exceptions import (
+    ConnectionAdmissionError,
     ConnectionFailedError,
     ConnectionReadError,
     ListeningConnectionFailedError,
@@ -59,6 +61,7 @@ from ..protocol.messages import (
     SetListenPort,
 )
 from . import upnp
+from .admission import ConnectAdmission, ConnectPriority
 from ..tasks import BackgroundTask
 from .rate_limiter import RateLimiter
 from ..utils import task_counter, ticket_generator
@@ -68,6 +71,8 @@ if TYPE_CHECKING:
 
 
 logger = logging.getLogger(__name__)
+
+ADMISSION_LOG_INTERVAL: float = 30
 
 
 T = TypeVar('T', bound='MessageDataclass')
@@ -189,6 +194,16 @@ class Network:
             self._settings.network.limits.upload_speed_kbps)
         self._download_rate_limiter: RateLimiter = RateLimiter.create_limiter(
             self._settings.network.limits.download_speed_kbps)
+
+        # Outgoing peer connection admission
+        peer_settings = self._settings.network.peer
+        self.connect_admission: ConnectAdmission = ConnectAdmission(
+            max_concurrent=peer_settings.max_concurrent_connects,
+            rate=peer_settings.max_connects_per_second,
+            max_queued_low=peer_settings.max_queued_connect_requests,
+        )
+        self._admission_rejections_logged: int = 0
+        self._admission_last_log: float = 0.0
 
         # Debugging
         self._ip_overrides: dict[str, str] = self._settings.debug.ip_overrides
@@ -418,6 +433,36 @@ class Network:
             "currently %d peer connections (%d tasks)",
             count, len(self._create_peer_connection_tasks)
         )
+        self._log_admission_rejections()
+
+    def _log_admission_rejections(self, min_interval: float = 0):
+        now = time.monotonic()
+        if now - self._admission_last_log < min_interval:
+            return
+        stats = self.connect_admission.stats
+        refused = stats.rejected + stats.expired
+        new_refused = refused - self._admission_rejections_logged
+        if new_refused > 0:
+            self._admission_last_log = now
+            logger.warning(
+                "connect admission refused %d ConnectToPeer requests "
+                "(active=%d, queued=%d, total rejected=%d, total expired=%d)",
+                new_refused, stats.active, stats.queued, stats.rejected,
+                stats.expired
+            )
+            self._admission_rejections_logged = refused
+
+    @staticmethod
+    def _connect_priority(typ: str, requested_by_peer: bool) -> ConnectPriority:
+        """Determines the admission priority of an outgoing connect attempt.
+        Connections we initiate and file connections are served first; peer
+        (P) connections requested by other peers, mostly search replies, last
+        """
+        if typ == PeerConnectionType.FILE or not requested_by_peer:
+            return ConnectPriority.HIGH
+        if typ == PeerConnectionType.DISTRIBUTED:
+            return ConnectPriority.NORMAL
+        return ConnectPriority.LOW
 
     async def _upnp_job(self):
         """This job ensures the UPnP port mappings are created and maintained.
@@ -922,19 +967,22 @@ class Network:
         # Override IP address if requested
         ip = self._ip_overrides.get(username, ip)
 
-        logger.debug(
-            "attempting to connect directly to peer : %r %s:%d",
-            username, ip, port
-        )
-        connection = PeerConnection(
-            ip, port, self,
-            connection_type=typ,
-            username=username,
-            obfuscated=obfuscate
-        )
-        self.peer_connections.append(connection)
+        async with self.connect_admission.slot(
+                self._connect_priority(typ, requested_by_peer=False)):
+            logger.debug(
+                "attempting to connect directly to peer : %r %s:%d",
+                username, ip, port
+            )
+            connection = PeerConnection(
+                ip, port, self,
+                connection_type=typ,
+                username=username,
+                obfuscated=obfuscate
+            )
+            self.peer_connections.append(connection)
 
-        await connection.connect()
+            await connection.connect()
+
         await connection.send_message(
             PeerInit.Request(
                 self._settings.credentials.username,
@@ -1035,6 +1083,21 @@ class Network:
         ip = self._ip_overrides.get(message.username, message.ip)
         port, obfuscate = self.select_port(message.port, message.obfuscated_port)
 
+        max_wait = self._settings.network.peer.connect_request_max_wait or None
+        try:
+            await self.connect_admission.acquire(
+                self._connect_priority(message.typ, requested_by_peer=True),
+                max_wait=max_wait
+            )
+        except ConnectionAdmissionError:
+            await self.server_connection.send_message(
+                CannotConnect.Request(
+                    ticket=message.ticket,
+                    username=message.username
+                )
+            )
+            raise
+
         peer_connection = PeerConnection(
             ip, port, self,
             connection_type=message.typ,
@@ -1044,7 +1107,10 @@ class Network:
         self.peer_connections.append(peer_connection)
 
         try:
-            await peer_connection.connect()
+            try:
+                await peer_connection.connect()
+            finally:
+                self.connect_admission.release()
             await peer_connection.send_message(
                 PeerPierceFirewall.Request(message.ticket)
             )
@@ -1311,6 +1377,11 @@ class Network:
             task.result()
         except asyncio.CancelledError:
             logger.debug("cancelled ConnectToPeer request : %s", message)
+        except ConnectionAdmissionError as exc:
+            # Summarized periodically by _log_admission_rejections
+            logger.debug("refused ConnectToPeer request : %s : %r", message, exc)
+            self._log_admission_rejections(
+                min_interval=ADMISSION_LOG_INTERVAL)
         except Exception as exc:
             logger.warning("failed to fulfill ConnectToPeer request : %s : %r", message, exc)
         else:
@@ -1324,3 +1395,4 @@ class Network:
 
         self._log_connections_task.cancel()
         self._upnp_task.cancel()
+        self.connect_admission.close()
