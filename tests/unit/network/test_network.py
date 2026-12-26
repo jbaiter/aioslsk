@@ -3,15 +3,16 @@ import pytest
 from unittest.mock import AsyncMock, Mock
 from typing import Optional
 
-from aioslsk.events import EventBus
+from aioslsk.events import EventBus, PeerInitializedEvent
 from aioslsk.exceptions import (
     ConnectionFailedError,
     ConnectionWriteError,
     ListeningConnectionFailedError,
     PeerConnectionError,
 )
-from aioslsk.network.network import Network, ListeningConnectionErrorMode
-from aioslsk.protocol.messages import GetPeerAddress
+from aioslsk.network.connection import CloseReason
+from aioslsk.network.network import Network, ListeningConnectionErrorMode, PeerFuture
+from aioslsk.protocol.messages import GetPeerAddress, PeerPierceFirewall
 from aioslsk.settings import Settings
 
 
@@ -440,3 +441,77 @@ class TestConnectAdmissionIntegration:
 
         await network._make_direct_connection(1, 'peer1', 'P', ip='1.2.3.4', port=1234)
         assert observed == [1, 0]
+
+
+class TestOnPeerAcceptedPierceFirewall:
+    """Regression tests for the pierce firewall ticket race (Bugsink VOLIERE-1).
+
+    ``on_peer_accepted`` looks the ticket up in ``_expected_connection_futures``,
+    awaits the event bus and only then calls ``set_result``. The future can be
+    settled in between (race loser, timeout, caller cancellation) while the
+    ticket is still registered, because the done callback that removes it is
+    deferred via ``loop.call_soon()``. ``set_result`` on a settled future raises
+    ``InvalidStateError``; the connection must be disconnected instead.
+    """
+
+    def _create_network(self) -> Network:
+        network = Network(Settings(**DEFAULT_SETTINGS), EventBus())
+        network.server_connection = Mock()
+        return network
+
+    def _make_pierce_connection(self, ticket: int) -> Mock:
+        connection = Mock()
+        connection.hostname = "10.0.0.1"
+        connection.port = 2234
+        connection.receive_message_object = AsyncMock(
+            return_value=PeerPierceFirewall.Request(ticket=ticket))
+        connection.disconnect = AsyncMock()
+        return connection
+
+    @pytest.mark.asyncio
+    async def test_settled_future_at_lookup_disconnects_without_raising(self):
+        network = self._create_network()
+        ticket = 12345
+        future = PeerFuture(ticket, username="peer0", typ="P")
+        future.cancel()
+        # No done callback attached: the ticket stays registered even though
+        # the future is already settled.
+        network._expected_connection_futures[ticket] = future
+        connection = self._make_pierce_connection(ticket)
+
+        await network.on_peer_accepted(connection)
+
+        connection.disconnect.assert_awaited_once_with(CloseReason.REQUESTED)
+
+    @pytest.mark.asyncio
+    async def test_future_cancelled_during_event_emit_disconnects_without_raising(self):
+        network = self._create_network()
+        ticket = 12345
+        future = PeerFuture(ticket, username="peer0", typ="P")
+        network._expected_connection_futures[ticket] = future
+
+        async def cancel_during_emit(event):
+            # Simulates the indirect attempt losing the race (or timing out)
+            # while on_peer_accepted is awaiting the event bus.
+            future.cancel()
+
+        network._event_bus.register(PeerInitializedEvent, cancel_during_emit)
+        connection = self._make_pierce_connection(ticket)
+
+        await network.on_peer_accepted(connection)
+
+        assert future.cancelled()
+        connection.disconnect.assert_awaited_once_with(CloseReason.REQUESTED)
+
+    @pytest.mark.asyncio
+    async def test_pending_future_still_receives_the_connection(self):
+        network = self._create_network()
+        ticket = 12345
+        future = PeerFuture(ticket, username="peer0", typ="P")
+        network._expected_connection_futures[ticket] = future
+        connection = self._make_pierce_connection(ticket)
+
+        await network.on_peer_accepted(connection)
+
+        assert future.result() is connection
+        connection.disconnect.assert_not_awaited()

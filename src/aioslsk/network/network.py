@@ -1333,7 +1333,24 @@ class Network:
                 await self._event_bus.emit(
                     PeerInitializedEvent(connection, requested=True))
 
-                connection_future.set_result(connection)
+                try:
+                    connection_future.set_result(connection)
+                except asyncio.InvalidStateError:
+                    # The future was settled while we were awaiting the event
+                    # bus: the indirect attempt lost the race to a direct
+                    # connection, timed out, received CannotConnect or was
+                    # cancelled by the caller. The ticket is only removed from
+                    # _expected_connection_futures by the future's done
+                    # callback, which asyncio defers via loop.call_soon(), so
+                    # the lookup above can still succeed for an
+                    # already-settled future. Nobody is waiting for this
+                    # connection anymore.
+                    logger.warning(
+                        "%s:%d : pierce firewall ticket %d already settled : %r",
+                        connection.hostname, connection.port, ticket,
+                        connection_future
+                    )
+                    await connection.disconnect(CloseReason.REQUESTED)
 
         else:
             logger.warning(
