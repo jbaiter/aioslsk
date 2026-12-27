@@ -145,8 +145,9 @@ Wishlist Searches
 ~~~~~~~~~~~~~~~~~
 
 Wishlist searches are periodic searches made by the client to the server. The interval is determined
-by the server. To add a wishlist search simply add an entry to the settings, it will be picked up
-at the next interval:
+by the server. One enabled entry is sent per interval, rotating through the settings list and
+skipping disabled entries, so each enabled entry runs once per full rotation. To add a wishlist
+search simply append an entry to the settings and it will join the rotation:
 
 .. code-block:: python
 

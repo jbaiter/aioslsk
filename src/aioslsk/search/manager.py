@@ -81,6 +81,11 @@ class SearchManager(BaseManager):
         self.search_inactivity_timeout: Optional[int] = None
         self.wishlist_interval: Optional[int] = None
         self.excluded_search_phrases: list[str] = []
+        # Rotate one enabled entry per interval. The query anchor keeps the
+        # rotation stable when callers replace the settings list.
+        self._wishlist_cursor = 0
+        self._wishlist_last_query: Optional[str] = None
+        self._wishlist_last_occurrence = 0
 
         self.register_listeners()
 
@@ -285,26 +290,52 @@ class SearchManager(BaseManager):
             self._search_reply_tasks.remove(task)
 
     async def _wishlist_job(self):
-        """Job handling wishlist queries, this method is intended to be run as
-        a task. This method will run at the given ``interval`` (returned by the
-        server after logon).
-        """
+        """Send one enabled wishlist query, rotating at each server interval."""
         items = self._settings.searches.wishlist
+        if not items:
+            return
 
-        timeout = self._get_wishlist_request_timeout()
+        start = self._wishlist_cursor
+        if self._wishlist_last_query is not None:
+            occurrence = 0
+            for index, item in enumerate(items):
+                if item.query != self._wishlist_last_query:
+                    continue
+                if occurrence == self._wishlist_last_occurrence:
+                    start = index + 1
+                    break
+                occurrence += 1
+            else:
+                # The last entry was removed or renamed. Its old successor is
+                # still the best available position in the updated list.
+                start = min(start, len(items) - 1)
 
-        enabled_items = list(filter(lambda item: item.enabled, items))
-        logger.info("starting wishlist search of %d items", len(enabled_items))
-        # Recreate
-        for item in enabled_items:
+        for offset in range(len(items)):
+            index = (start + offset) % len(items)
+            item = items[index]
+            if not item.enabled:
+                continue
+
+            # Anchor before the await so a settings replacement during the send
+            # cannot reset the rotation. The occurrence distinguishes duplicate
+            # queries, which standalone settings can contain.
+            self._wishlist_last_query = item.query
+            self._wishlist_last_occurrence = sum(
+                previous.query == item.query for previous in items[:index]
+            )
+            self._wishlist_cursor = (index + 1) % len(items)
+            logger.info("starting wishlist search for %r", item.query)
             ticket = next(self._ticket_generator)
-
             request = SearchRequest(
                 ticket,
                 item.query,
                 search_type=SearchType.WISHLIST
             )
+            timeout = self._get_wishlist_request_timeout()
             await self._send_request(request, WishlistSearch.Request(ticket, item.query), timeout)
+            return
+
+        logger.debug("no enabled wishlist queries")
 
     def _get_wishlist_request_timeout(self) -> int:
         timeout = self._settings.searches.send.wishlist_request_timeout

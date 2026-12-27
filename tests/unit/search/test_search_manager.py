@@ -5,11 +5,12 @@ from aioslsk.protocol.messages import (
     FileSearch,
     RoomSearch,
     PeerSearchReply,
+    WishlistSearch,
 )
 from aioslsk.search.manager import SearchManager
 from aioslsk.search.model import SearchType, SearchRequest
 from aioslsk.shares.model import SharedDirectory, SharedItem
-from aioslsk.settings import Settings
+from aioslsk.settings import Settings, WishlistSettingEntry
 
 import asyncio
 import pytest
@@ -94,6 +95,92 @@ class TestSearchManager:
         manager._network.send_server_messages.assert_awaited_once_with(
             RoomSearch.Request('room0', request.ticket, 'query')
         )
+
+    @pytest.mark.asyncio
+    async def test_wishlist_rotates_one_enabled_query_per_job(self, manager: SearchManager):
+        manager._settings.searches.send.wishlist_request_timeout = 0
+        manager._settings.searches.wishlist = [
+            WishlistSettingEntry(query='one'),
+            WishlistSettingEntry(query='disabled', enabled=False),
+            WishlistSettingEntry(query='two'),
+            WishlistSettingEntry(query='three'),
+        ]
+
+        for _ in range(5):
+            await manager._wishlist_job()
+
+        sent = manager._network.send_server_messages.await_args_list
+        assert [awaited.args[0].query for awaited in sent] == [
+            'one', 'two', 'three', 'one', 'two'
+        ]
+        assert all(isinstance(awaited.args[0], WishlistSearch.Request) for awaited in sent)
+
+    @pytest.mark.asyncio
+    async def test_wishlist_rotation_distinguishes_duplicate_queries(self, manager: SearchManager):
+        manager._settings.searches.send.wishlist_request_timeout = 0
+        manager._settings.searches.wishlist = [
+            WishlistSettingEntry(query='same'),
+            WishlistSettingEntry(query='same'),
+            WishlistSettingEntry(query='other'),
+        ]
+
+        for expected_cursor in (1, 2, 0, 1):
+            await manager._wishlist_job()
+            assert manager._wishlist_cursor == expected_cursor
+
+        sent = manager._network.send_server_messages.await_args_list
+        assert [awaited.args[0].query for awaited in sent] == [
+            'same', 'same', 'other', 'same'
+        ]
+
+    @pytest.mark.asyncio
+    async def test_wishlist_rotation_survives_settings_replacement(self, manager: SearchManager):
+        manager._settings.searches.send.wishlist_request_timeout = 0
+        manager._settings.searches.wishlist = [
+            WishlistSettingEntry(query='one'),
+            WishlistSettingEntry(query='two'),
+            WishlistSettingEntry(query='three'),
+        ]
+        await manager._wishlist_job()
+
+        manager._settings.searches.wishlist = [
+            WishlistSettingEntry(query='zero'),
+            WishlistSettingEntry(query='one'),
+            WishlistSettingEntry(query='two'),
+            WishlistSettingEntry(query='three'),
+        ]
+        await manager._wishlist_job()
+
+        manager._settings.searches.wishlist = [
+            WishlistSettingEntry(query='zero'),
+            WishlistSettingEntry(query='one'),
+            WishlistSettingEntry(query='three'),
+        ]
+        await manager._wishlist_job()
+        manager._settings.searches.wishlist[2].enabled = False
+        await manager._wishlist_job()
+        await manager._wishlist_job()
+
+        sent = manager._network.send_server_messages.await_args_list
+        assert [awaited.args[0].query for awaited in sent] == [
+            'one', 'two', 'three', 'zero', 'one'
+        ]
+
+    @pytest.mark.asyncio
+    async def test_wishlist_sends_nothing_when_every_entry_is_disabled(self, manager: SearchManager):
+        manager._settings.searches.send.wishlist_request_timeout = 0
+        manager._settings.searches.wishlist = [
+            WishlistSettingEntry(query='one', enabled=False),
+            WishlistSettingEntry(query='two', enabled=False),
+        ]
+
+        await manager._wishlist_job()
+        manager._network.send_server_messages.assert_not_awaited()
+
+        manager._settings.searches.wishlist[1].enabled = True
+        await manager._wishlist_job()
+        message = manager._network.send_server_messages.await_args.args[0]
+        assert message.query == 'two'
 
     @pytest.mark.asyncio
     async def test_onPeerSearchReply_shouldStoreResultsAndEmit(self, manager: SearchManager):
